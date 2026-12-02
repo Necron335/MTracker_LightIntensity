@@ -44,7 +44,9 @@ import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import Bool, Float32
+from std_msgs.msg import Bool, Float32 , Float64
+
+from mtracker_esc.trajectory import LocalQuadraticGradientEstimator
 
 try:
     # Recommended filename inside the package: controller.py
@@ -88,6 +90,9 @@ class MTrackerExtremumSeekingNode(Node):
         )
         self.cmd_topic = str(
             self.declare_parameter("cmd_topic", "/cmd_vel").value
+        )
+        self.alpha_topic = str(
+            self.declare_parameter("alpha_topic", "/esc/alpha").value
         )
 
         # Transverse-function parameters. rho values are in metres;
@@ -159,7 +164,7 @@ class MTrackerExtremumSeekingNode(Node):
             self.declare_parameter("max_light_pair_delta", 0.25).value
         )
         self.enable_motion = bool(
-            self.declare_parameter("enable_motion", False).value
+            self.declare_parameter("enable_motion", True).value
         )
         self.alpha = float(self.declare_parameter("alpha_initial", 0.0).value)
         self.alpha %= 2.0 * math.pi
@@ -184,11 +189,18 @@ class MTrackerExtremumSeekingNode(Node):
         self._light_valid_rx_time: Optional[float] = None
 
         # Each entry is (monotonic_time, local_sensor_x, local_sensor_y, lux).
-        self._samples: Deque[Tuple[float, float, float, float]] = deque()
+        self._gradient_estimator = LocalQuadraticGradientEstimator(
+            estimation_window=self.estimation_window,
+            polynomial_scale=self.polynomial_scale,
+            min_samples=self.min_samples,
+            max_fit_condition=self.max_fit_condition,
+            sensor_offset_x=self.sensor_offset_x,
+            sensor_offset_y=self.sensor_offset_y,
+        )
         self._last_gradient: Optional[np.ndarray] = None
-        self._last_fit_condition: Optional[float] = None
-
         # ------------------------------ ROS I/O ------------------------------
+
+        self._alpha_pub = self.create_publisher(Float64, self.alpha_topic, 10)
         self._cmd_pub = self.create_publisher(Twist, self.cmd_topic, 10)
         self._odom_sub = self.create_subscription(
             Odometry, self.odom_topic, self._on_odom, 10
@@ -282,28 +294,7 @@ class MTrackerExtremumSeekingNode(Node):
     # ---------------------------------------------------------------------
     # Estimator: local quadratic least-squares fit over one sliding window
     # ---------------------------------------------------------------------
-    def _prune_samples(self, now_mono: float) -> None:
-        cutoff = now_mono - self.estimation_window
-        while self._samples and self._samples[0][0] < cutoff:
-            self._samples.popleft()
 
-    def _current_sensor_coordinates(self, f: np.ndarray) -> np.ndarray:
-        """Return sensor position in the virtual frame's local XY coordinates.
-
-        If the BH1750 is mounted at the base_link origin, both offsets are zero
-        and this simply returns [f_x, f_y]. Otherwise rotate the body-frame
-        sensor offset by f_theta and add it to the transverse translation.
-        """
-        c = math.cos(float(f[2]))
-        s = math.sin(float(f[2]))
-        offset_local = np.array(
-            [
-                c * self.sensor_offset_x - s * self.sensor_offset_y,
-                s * self.sensor_offset_x + c * self.sensor_offset_y,
-            ],
-            dtype=float,
-        )
-        return np.asarray(f[:2], dtype=float) + offset_local
 
     def _try_add_latest_measurement(
         self, now_mono: float, f: np.ndarray
@@ -332,69 +323,13 @@ class MTrackerExtremumSeekingNode(Node):
         if self._light_lux < 0.0:
             return
 
-        sensor_xy = self._current_sensor_coordinates(f)
-        self._samples.append(
-            (
-                self._light_rx_time,
-                float(sensor_xy[0]),
-                float(sensor_xy[1]),
-                float(self._light_lux),
-            )
-        )
-        self._prune_samples(now_mono)
-
-    def _estimate_local_gradient(self) -> Optional[np.ndarray]:
-        """Fit a 2nd-order polynomial and return gradient at local origin.
-
-        mu_hat(x,y) = c0 + c1*xn + c2*yn + c3*xn^2 + c4*xn*yn + c5*yn^2
-        xn=x/polynomial_scale, yn=y/polynomial_scale.
-
-        Thus d(mu_hat)/dx at (0,0) = c1/polynomial_scale and similarly for y.
-        """
-        if len(self._samples) < self.min_samples:
-            return None
-
-        data = np.asarray(list(self._samples), dtype=float)
-        x = data[:, 1] / self.polynomial_scale
-        y = data[:, 2] / self.polynomial_scale
-        lux = data[:, 3]
-
-        design = np.column_stack(
-            (
-                np.ones_like(x),
-                x,
-                y,
-                x * x,
-                x * y,
-                y * y,
-            )
+        self._gradient_estimator.add_sample(
+            sample_time=self._light_rx_time,
+            now_mono=now_mono,
+            f=f,
+            lux=self._light_lux,
         )
 
-        # SVD-based least squares avoids explicitly forming A.T @ A.
-        singular_values = np.linalg.svd(design, compute_uv=False)
-        if singular_values.size < 6 or singular_values[-1] <= 1.0e-12:
-            self._last_fit_condition = math.inf
-            return None
-
-        condition = float(singular_values[0] / singular_values[-1])
-        self._last_fit_condition = condition
-        if not math.isfinite(condition) or condition > self.max_fit_condition:
-            return None
-
-        coefficients, _, rank, _ = np.linalg.lstsq(design, lux, rcond=None)
-        if rank < 6 or not np.all(np.isfinite(coefficients)):
-            return None
-
-        gradient = np.array(
-            [
-                coefficients[1] / self.polynomial_scale,
-                coefficients[2] / self.polynomial_scale,
-            ],
-            dtype=float,
-        )
-        if not np.all(np.isfinite(gradient)):
-            return None
-        return gradient
 
     # ---------------------------------------------------------------------
     # ESC and Transverse Function control
@@ -498,9 +433,9 @@ class MTrackerExtremumSeekingNode(Node):
 
             # Process the most recent sensor message once and update the window.
             self._try_add_latest_measurement(now_mono, f)
-            self._prune_samples(now_mono)
+            self.trajectory.prune_samples(now_mono)
 
-            local_gradient = self._estimate_local_gradient()
+            local_gradient = self.trajectory.estimate_gradient()
             self._last_gradient = (
                 None if local_gradient is None else local_gradient.copy()
             )
@@ -556,6 +491,11 @@ class MTrackerExtremumSeekingNode(Node):
             # valid command has been produced and published.
             self.alpha = integrate_alpha(self.alpha, alpha_dot, dt)
 
+
+            alpha_msg = Float64()
+            alpha_msg.data = float(self.alpha)
+            self._alpha_pub.publish(alpha_msg)
+
             # Compact diagnostics at 1 Hz.
             if elapsed - self._last_log_time >= 1.0:
                 self._last_log_time = elapsed
@@ -566,13 +506,12 @@ class MTrackerExtremumSeekingNode(Node):
                         f"grad_local=[{local_gradient[0]:.3f}, "
                         f"{local_gradient[1]:.3f}] lx/m"
                     )
-                fit_text = (
-                    "n/a"
-                    if self._last_fit_condition is None
-                    else f"{self._last_fit_condition:.2e}"
-                )
+                fit_cond = self.trajectory.last_fit_condition
+                fit_text = "n/a" if fit_cond is None else f"{fit_cond:.2e}"
+                
                 self.get_logger().info(
-                    f"lux={self._light_lux:.2f}; samples={len(self._samples)}; "
+                    f"lux={self._light_lux:.2f}; "
+                    f"samples={len(self._gradient_estimator)}; "
                     f"{grad_text}; fit_cond={fit_text}; "
                     f"nu=[{nu[0]:.4f}, {nu[1]:.4f}, {nu[2]:.4f}]; "
                     f"u=[vx={vx:.4f}, omega={omega:.4f}, "

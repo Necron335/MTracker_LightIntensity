@@ -313,6 +313,24 @@ def physical_control(u_bar: np.ndarray) -> np.ndarray:
     u_bar = _as_vec3(u_bar, "u_bar")
     return u_bar[:2].copy()
 
+def integrate_alpha(alpha: float, alpha_dot: float, dt: float) -> float:
+    """Integrate transverse phase alpha over timestep dt and wrap to [0, 2*pi)."""
+    alpha_val = float(alpha)
+    alpha_dot_val = float(alpha_dot)
+    dt_val = float(dt)
+
+    if not (
+        np.isfinite(alpha_val)
+        and np.isfinite(alpha_dot_val)
+        and np.isfinite(dt_val)
+    ):
+        raise ValueError("alpha, alpha_dot, and dt must be finite numbers.")
+    if dt_val < 0.0:
+        raise ValueError("dt must be non-negative.")
+
+    two_pi = 2.0 * np.pi
+    next_alpha = (alpha_val + alpha_dot_val * dt_val) % two_pi
+    return float(next_alpha)
 
 if __name__ == "__main__":
     # Example values only. Replace them with the parameters selected for
